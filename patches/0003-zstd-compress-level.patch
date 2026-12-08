@@ -1,0 +1,25 @@
+From cc55f9735a858a84d67712c7dd1fe1647edf373f Mon Sep 17 00:00:00 2001
+From: root <admin@byang.de>
+Date: Mon, 19 Jan 2026 22:46:50 +0800
+Subject: [PATCH] zstd compress level
+
+---
+ scripts/Makefile.modinst | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/Makefile.modinst b/scripts/Makefile.modinst
+index 9ba45e5b32b1..73a578de3a20 100644
+--- a/scripts/Makefile.modinst
++++ b/scripts/Makefile.modinst
+@@ -150,7 +150,7 @@ quiet_cmd_gzip = GZIP    $@
+ quiet_cmd_xz = XZ      $@
+       cmd_xz = $(XZ) --check=crc32 --lzma2=dict=1MiB -f $<
+ quiet_cmd_zstd = ZSTD    $@
+-      cmd_zstd = $(ZSTD) --rm -f -q $<
++      cmd_zstd = $(ZSTD) -12 -T0 --rm -f -q $<
+ 
+ $(dst)/%.ko.gz: $(dst)/%.ko FORCE
+ 	$(call cmd,gzip)
+-- 
+2.47.3
+
