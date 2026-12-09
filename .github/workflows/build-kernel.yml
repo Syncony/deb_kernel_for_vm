@@ -79,21 +79,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free runner disk space
+      - name: Prepare build directories
         run: |
           set -euo pipefail
           echo "BUILD_ROOT=${RUNNER_TEMP}/kernel-build" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
+          AVAIL_GB="$(df -BG --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc '0-9')"
+          if [ "${AVAIL_GB:-0}" -lt 25 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          fi
+          df -h "$RUNNER_TEMP"
 
       - name: Install build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bison dpkg-dev rsync flex libssl-dev debhelper-compat \
+            build-essential bison dpkg-dev rsync flex libssl-dev debhelper-compat \
             libelf-dev pahole libdw-dev bc kmod cpio zstd \
             ccache clang-19 lld-19 llvm-19
 
@@ -119,18 +121,26 @@ jobs:
           set -euo pipefail
           mkdir -p "$BUILD_ROOT/src"
           cd "$BUILD_ROOT/src"
-          git init
-          if ! git fetch --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git "$FULL_SHA" 2>/dev/null; then
-            if ! git fetch --depth 1 https://github.com/gregkh/linux.git "$FULL_SHA" 2>/dev/null; then
-              git fetch --depth 1 https://github.com/gregkh/linux.git linux-rolling-stable
-              FETCHED_SHA="$(git rev-parse FETCH_HEAD)"
-              if [ "$FETCHED_SHA" != "$FULL_SHA" ]; then
-                echo "upstream sha mismatch: expected $FULL_SHA, got $FETCHED_SHA" >&2
-                exit 1
+          if curl -fsSL "https://github.com/gregkh/linux/archive/${FULL_SHA}.tar.gz" \
+            | tar -xz --strip-components=1 && [ -f Makefile ]; then
+            echo "Fetched tarball for $FULL_SHA"
+          else
+            rm -rf "$BUILD_ROOT/src"
+            mkdir -p "$BUILD_ROOT/src"
+            cd "$BUILD_ROOT/src"
+            git init
+            if ! git fetch --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git "$FULL_SHA" 2>/dev/null; then
+              if ! git fetch --depth 1 https://github.com/gregkh/linux.git "$FULL_SHA" 2>/dev/null; then
+                git fetch --depth 1 https://github.com/gregkh/linux.git linux-rolling-stable
+                FETCHED_SHA="$(git rev-parse FETCH_HEAD)"
+                if [ "$FETCHED_SHA" != "$FULL_SHA" ]; then
+                  echo "upstream sha mismatch: expected $FULL_SHA, got $FETCHED_SHA" >&2
+                  exit 1
+                fi
               fi
             fi
+            git checkout --detach FETCH_HEAD
           fi
-          git checkout --detach FETCH_HEAD
 
       - name: Apply patches
         run: |
@@ -165,7 +175,8 @@ jobs:
             LLVM=-19 LLVM_IAS=1 \
             CC="ccache clang-19" HOSTCC="ccache clang-19" \
             KCFLAGS="-march=x86-64-v2 -pipe" \
-            LOCALVERSION=-cloud
+            LOCALVERSION=-cloud \
+            DPKG_FLAGS="-Ppkg.linux-upstream.nokerneldbg"
           rm -f "$BUILD_ROOT"/*upstream* "$BUILD_ROOT"/*-dbg_*
           ccache -s
 
