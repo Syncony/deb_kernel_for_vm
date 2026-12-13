@@ -8,24 +8,23 @@ Reworked modified BBRv3 patch against Linux 7.3.8:
 - Compact struct bbr3 (168B -> 148B, hot-first 2-cacheline layout) and shrink ICSK_CA_PRIV_SIZE (176B -> 152B) with full 32-bit round/probe counters
 - Fix BTF kfunc symbol collision with tcp_bbr, missing BPF struct_ops CFI stubs, 32-bit mstamp zero-sentinel wrap, 20-bit tx.in_flight wrap, TCP_ECN_ECT_PERMANENT leak, AccECN PENDING check, ECN_LOW disable cleanup, multi-skb loss-floor ordering, jiffies=0 wrap, fast-path loss bypass, NULL/uninit module_param handling, and dead fast_ack_mode
 - Preserve .min_tso_segs ABI alongside optional .tso_segs, keep u64 rate_sample.prior_mstamp, and cut tcp_bbr3.c by ~50%
+- Add statistical small-sample binomial confidence gate (continuity-corrected 95% score test), minimum-sample & non-queued bg_loss accumulation, and RTO/Undo outage baseline isolation
 ---
  include/linux/tcp.h                |    3 +-
  include/net/inet_connection_sock.h |    2 +-
- include/net/tcp.h                  |   68 +-
+ include/net/tcp.h                  |   69 +-
  include/net/tcp_ecn.h              |   10 +-
  include/uapi/linux/inet_diag.h     |   23 +
  include/uapi/linux/rtnetlink.h     |    4 +-
- include/uapi/linux/tcp.h           |    1 +
  net/ipv4/Kconfig                   |   12 +
  net/ipv4/Makefile                  |    1 +
  net/ipv4/bpf_tcp_ca.c              |   12 +
- net/ipv4/tcp.c                     |    2 +
- net/ipv4/tcp_bbr3.c                | 1521 ++++++++++++++++++++++++++++
- net/ipv4/tcp_input.c               |   48 +-
+ net/ipv4/tcp_bbr3.c                | 1575 ++++++++++++++++++++++++++++
+ net/ipv4/tcp_input.c               |   52 +-
  net/ipv4/tcp_minisocks.c           |    2 +
  net/ipv4/tcp_output.c              |   61 +-
  net/ipv4/tcp_timer.c               |    1 +
- 16 files changed, 1739 insertions(+), 32 deletions(-)
+ 14 files changed, 1796 insertions(+), 31 deletions(-)
  create mode 100644 net/ipv4/tcp_bbr3.c
 
 diff --git a/include/linux/tcp.h b/include/linux/tcp.h
@@ -77,7 +76,7 @@ index 00c2bcd..44b8e28 100644
  	tp->ecn_flags |= mode;
  }
  
-@@ -891,6 +895,15 @@ static inline unsigned long tcp_reqsk_timeout(struct request_sock *req)
+@@ -891,6 +895,16 @@ static inline unsigned long tcp_reqsk_timeout(struct request_sock *req)
  
  u32 tcp_delack_max(const struct sock *sk);
  
@@ -86,14 +85,15 @@ index 00c2bcd..44b8e28 100644
 +{
 +	struct tcp_sock *tp = tcp_sk(sk);
 +
-+	if (dst_feature(dst, RTAX_FEATURE_ECN_LOW))
++	if ((tp->ecn_flags & TCP_ECN_MODE_ANY) &&
++	    dst_feature(dst, RTAX_FEATURE_ECN_LOW))
 +		tp->ecn_flags |= TCP_ECN_LOW;
 +}
 +
  /* Compute the actual rto_min value */
  static inline u32 tcp_rto_min(const struct sock *sk)
  {
-@@ -1028,6 +1041,11 @@ static inline u32 tcp_stamp_us_delta(u64 t1, u64 t0)
+@@ -1028,6 +1042,11 @@ static inline u32 tcp_stamp_us_delta(u64 t1, u64 t0)
  	return max_t(s64, t1 - t0, 0);
  }
  
@@ -105,7 +105,7 @@ index 00c2bcd..44b8e28 100644
  /* provide the departure time in us unit */
  static inline u64 tcp_skb_timestamp_us(const struct sk_buff *skb)
  {
-@@ -1141,9 +1159,14 @@ struct tcp_skb_cb {
+@@ -1141,9 +1160,14 @@ struct tcp_skb_cb {
  			/* pkts S/ACKed so far upon tx of skb, incl retrans: */
  			__u32 delivered;
  			/* start of send pipeline phase */
@@ -123,7 +123,7 @@ index 00c2bcd..44b8e28 100644
  		} tx;   /* only used for outgoing skbs */
  		union {
  			struct inet_skb_parm	h4;
-@@ -1254,6 +1277,7 @@ enum tcp_ca_event {
+@@ -1254,6 +1278,7 @@ enum tcp_ca_event {
  	CA_EVENT_LOSS,		/* loss timeout */
  	CA_EVENT_ECN_NO_CE,	/* ECT set, but not CE marked */
  	CA_EVENT_ECN_IS_CE,	/* received CE marked IP packet */
@@ -131,7 +131,7 @@ index 00c2bcd..44b8e28 100644
  };
  
  /* Information about inbound ACK, passed to cong_ops->in_ack_event() */
-@@ -1282,9 +1306,11 @@ enum tcp_ca_ack_event_flags {
+@@ -1282,9 +1307,11 @@ enum tcp_ca_ack_event_flags {
  #define TCP_CONG_ECT_1_NEGOTIATION	BIT(3)
  /* Cannot fallback to RFC3168 during AccECN negotiation */
  #define TCP_CONG_NO_FALLBACK_RFC3168	BIT(4)
@@ -144,7 +144,7 @@ index 00c2bcd..44b8e28 100644
  
  union tcp_cc_info;
  
-@@ -1303,11 +1329,14 @@ struct ack_sample {
+@@ -1303,11 +1330,14 @@ struct ack_sample {
   * A sample is invalid if "delivered" or "interval_us" is negative.
   */
  struct rate_sample {
@@ -161,7 +161,7 @@ index 00c2bcd..44b8e28 100644
  	long interval_us;	/* time for tp->delivered to incr "delivered" */
  	u32 snd_interval_us;	/* snd interval for delivered packets */
  	u32 rcv_interval_us;	/* rcv interval for delivered packets */
-@@ -1318,7 +1347,9 @@ struct rate_sample {
+@@ -1318,7 +1348,9 @@ struct rate_sample {
  	u32  last_end_seq;	/* end_seq of most recently ACKed packet */
  	bool is_app_limited;	/* is sample from packet with bubble in pipe? */
  	bool is_retrans;	/* is sample from retransmission? */
@@ -171,7 +171,7 @@ index 00c2bcd..44b8e28 100644
  };
  
  struct tcp_congestion_ops {
-@@ -1363,6 +1394,12 @@ struct tcp_congestion_ops {
+@@ -1363,6 +1395,12 @@ struct tcp_congestion_ops {
  	/* override sysctl_tcp_min_tso_segs (optional) */
  	u32 (*min_tso_segs)(struct sock *sk);
  
@@ -184,7 +184,7 @@ index 00c2bcd..44b8e28 100644
  	/* new value of cwnd after loss (required) */
  	u32  (*undo_cwnd)(struct sock *sk);
  	/* returns the multiplier used in tcp_sndbuf_expand (optional) */
-@@ -1421,6 +1458,14 @@ static inline char *tcp_ca_get_name_by_key(u32 key, char *buffer)
+@@ -1421,6 +1459,14 @@ static inline char *tcp_ca_get_name_by_key(u32 key, char *buffer)
  }
  #endif
  
@@ -199,7 +199,7 @@ index 00c2bcd..44b8e28 100644
  static inline bool tcp_ca_needs_ecn(const struct sock *sk)
  {
  	const struct inet_connection_sock *icsk = inet_csk(sk);
-@@ -1471,6 +1516,17 @@ static inline bool tcp_skb_sent_after(u64 t1, u64 t2, u32 seq1, u32 seq2)
+@@ -1471,6 +1517,17 @@ static inline bool tcp_skb_sent_after(u64 t1, u64 t2, u32 seq1, u32 seq2)
  	return t1 > t2 || (t1 == t2 && after(seq1, seq2));
  }
  
@@ -300,18 +300,6 @@ index 3988b51..f76b0f1 100644
  
  struct rta_session {
  	__u8	proto;
-diff --git a/include/uapi/linux/tcp.h b/include/uapi/linux/tcp.h
-index 03772dd..83eaf13 100644
---- a/include/uapi/linux/tcp.h
-+++ b/include/uapi/linux/tcp.h
-@@ -185,6 +185,7 @@ enum tcp_fastopen_client_fail {
- #define TCPI_OPT_SYN_DATA	32 /* SYN-ACK acked data in SYN sent or rcvd */
- #define TCPI_OPT_USEC_TS	64 /* usec timestamps */
- #define TCPI_OPT_TFO_CHILD	128 /* child from a Fast Open option on SYN */
-+#define TCPI_OPT_ECN_LOW	256 /* Low-latency ECN enabled at conn init */
- 
- /*
-  * Sender's congestion state indicating normal or abnormal situations
 diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
 index 301b476..964107d 100644
 --- a/net/ipv4/Kconfig
@@ -391,25 +379,12 @@ index 791e150..2641996 100644
  	.cong_control = bpf_tcp_ca_cong_control,
  	.undo_cwnd = bpf_tcp_ca_undo_cwnd,
  	.sndbuf_expand = bpf_tcp_ca_sndbuf_expand,
-diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
-index de95bc5..7212d20 100644
---- a/net/ipv4/tcp.c
-+++ b/net/ipv4/tcp.c
-@@ -4283,6 +4283,8 @@ void tcp_get_info(struct sock *sk, struct tcp_info *info)
- 		info->tcpi_options |= TCPI_OPT_ECN;
- 	if (tp->ecn_flags & TCP_ECN_SEEN)
- 		info->tcpi_options |= TCPI_OPT_ECN_SEEN;
-+	if (tp->ecn_flags & TCP_ECN_LOW)
-+		info->tcpi_options |= TCPI_OPT_ECN_LOW;
- 	if (tp->syn_data_acked)
- 		info->tcpi_options |= TCPI_OPT_SYN_DATA;
- 	if (tp->tcp_usec_ts)
 diff --git a/net/ipv4/tcp_bbr3.c b/net/ipv4/tcp_bbr3.c
 new file mode 100644
-index 0000000..37d7992
+index 0000000..cee133d
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,1521 @@
+@@ -0,0 +1,1575 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Modified BBRv3 (throughput-biased Bottleneck Bandwidth and RTT) congestion
@@ -417,9 +392,9 @@ index 0000000..37d7992
 + *
 + * Local policy over the base two-bound (lo/hi) model:
 + *  - Random-loss discrimination: loss at tx_in_flight <= ref BDP without a
-+ *    standing queue is ignored below the adaptive background-loss floor;
-+ *    steady-state loss below the active floor (configured loss_thresh when
-+ *    queued, adaptive floor otherwise) does not cut bw_lo/inflight_lo.
++ *    standing queue is ignored below the adaptive background-loss floor using a
++ *    continuity-corrected 95% binomial confidence gate; bg_loss accumulates
++ *    over >= 50 non-queued, non-probing packets and isolates RTO/Undo outages.
 + *  - Stepped PROBE_UP pacing gain (1.1x -> 1.25x on sustained bw growth),
 + *    exiting early after 2 consecutive lossy no-growth rounds.
 + *  - PROBE_UP loss transitions via PROBE_DOWN with a 2-round refractory hold.
@@ -475,6 +450,7 @@ index 0000000..37d7992
 +	BBR_ECN_THRESH			= BBR_UNIT * 3 / 4,
 +	BBR_ECN_REPROBE_GAIN		= BBR_UNIT / 2,
 +	BBR_LOSS_HARD_THRESH		= BBR_UNIT * 10 / 100,
++	BBR_BG_LOSS_MIN_PKTS		= 50,
 +	BBR_FULL_ECN_CNT		= 3,
 +	BBR_INFLIGHT_HEADROOM		= BBR_UNIT * 5 / 100,
 +	BBR_BW_PROBE_MAX_ROUNDS		= 20,
@@ -521,13 +497,14 @@ index 0000000..37d7992
 +		round_start:1, loss_round_start:1, loss_in_round:1, ecn_in_round:1,
 +		loss_in_cycle:1, ecn_in_cycle:1, ce_state:1, try_fast_path:1,
 +		idle_restart:1, probe_rtt_round_done:1, probe_up_gain_idx:1, probe_up_lossy:1,
-+		full_bw_reached:1, full_bw_now:1, has_seen_rtt:1, bw_grew_in_probe:1,
++		full_bw_reached:1, full_bw_now:1, has_seen_rtt:1, unused_flag:1,
 +		bw_probe_samples:1, prev_probe_too_high:1, stopped_risky_probe:1,
 +		ecn_eligible:1, ecn_alpha_synced:1, extra_acked_win_idx:1;
 +	u32	rounds_since_probe:6, init_cwnd:7, full_bw_cnt:3, refractory_rounds:2,
 +		bw_probe_up_rounds:5, extra_acked_win_rtts:5, loss_events_in_round:4;
-+	u32	ack_epoch_acked:20, ecn_alpha:9, startup_ecn_rounds:2, unused2:1;
-+	u16	extra_acked[2], bg_loss, round_loss;
++	u32	ack_epoch_acked:20, ecn_alpha:9, startup_ecn_rounds:2, outage_in_round:1;
++	u16	extra_acked[2], bg_loss;
++	u8	bg_sample_lost, bg_sample_pkts;
 +	u32	round_lost_base, round_deliv_base;
 +	u32	round_min_rtt_us, standing_rtt_us;
 +	union { u32 probe_wait_us; u32 probe_up_bw; };
@@ -542,6 +519,8 @@ index 0000000..37d7992
 +struct bbr3_ctx {
 +	u32	sample_bw;
 +	u32	tso_segs_goal;
++	u32	prev_round_lost;
++	u64	prev_round_total;
 +};
 +
 +/* Writable module parameters (all range-checked via one shared ops table). */
@@ -681,6 +660,34 @@ index 0000000..37d7992
 +	return max(READ_ONCE(bbr3_loss_thresh), adaptive);
 +}
 +
++static inline u32 bbr3_active_loss_thresh(const struct sock *sk, bool strict_thresh)
++{
++	return strict_thresh ? READ_ONCE(bbr3_loss_thresh) :
++			       bbr3_loss_thresh_eff(inet_csk_ca(sk));
++}
++
++/* Continuity-corrected one-sided 95% binomial score test (z^2 = 11/4):
++ * (lost - 0.5 - p * total)^2 > (11 / 4) * p * (1 - p) * total,
++ * where p = thresh / BBR_UNIT. Prevents single/few random losses at
++ * small cwnd or tx_in_flight from tripping loss floors or hard caps.
++ */
++static inline bool bbr3_loss_exceeds(u64 lost, u64 total, u32 thresh)
++{
++	u64 num, expected, excess, rhs;
++
++	if (!lost || !total || thresh >= BBR_UNIT)
++		return false;
++	num = (lost << BBR_SCALE) - (BBR_UNIT >> 1);
++	expected = total * thresh;
++	if (num <= expected)
++		return false;
++	excess = num - expected;
++	if (excess >= (1ULL << 30))
++		return true;
++	rhs = 11ULL * thresh * (BBR_UNIT - thresh) * total;
++	return ((excess * excess) << 2) > rhs;
++}
++
 +static inline bool bbr3_queue_building(const struct sock *sk)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
@@ -695,19 +702,19 @@ index 0000000..37d7992
 +}
 +
 +static inline bool bbr3_loss_above_floor(const struct sock *sk, u32 extra_lost,
-+					 bool strict_thresh, bool check_prev_round)
++					 bool strict_thresh, const struct bbr3_ctx *ctx)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
 +	const struct bbr3 *bbr = inet_csk_ca(sk);
-+	u32 base = strict_thresh ? READ_ONCE(bbr3_loss_thresh) : bbr3_loss_thresh_eff(bbr);
-+	u32 thresh = base << (BBR_BG_LOSS_SCALE - BBR_SCALE);
++	u32 base = bbr3_active_loss_thresh(sk, strict_thresh);
 +	u64 lost, total;
 +
-+	if (check_prev_round && bbr->round_loss > thresh)
++	if (ctx && ctx->prev_round_total &&
++	    bbr3_loss_exceeds(ctx->prev_round_lost, ctx->prev_round_total, base))
 +		return true;
-+	lost = (u64)(tp->lost - bbr->round_lost_base) + extra_lost;
++	lost = (u64)(u32)(tp->lost - bbr->round_lost_base) + extra_lost;
 +	total = max_t(u64, lost + (u32)(tp->delivered - bbr->round_deliv_base), tcp_snd_cwnd(tp));
-+	return (lost << BBR_BG_LOSS_SCALE) > total * thresh;
++	return bbr3_loss_exceeds(lost, total, base);
 +}
 +
 +static u64 bbr3_rate_bytes_per_sec(const struct sock *sk, u64 rate, int gain, int margin)
@@ -922,7 +929,6 @@ index 0000000..37d7992
 +	struct tcp_sock *tp = tcp_sk(sk);
 +	struct bbr3 *bbr = inet_csk_ca(sk);
 +
-+	bbr->bw_grew_in_probe = 0;
 +	bbr->probe_up_gain_idx = 0;
 +	bbr->probe_up_lossy = 0;
 +	bbr->probe_up_bw = bbr3_max_bw(bbr);
@@ -993,16 +999,14 @@ index 0000000..37d7992
 +	const struct bbr3 *bbr = inet_csk_ca(sk);
 +
 +	if (rs->lost > 0 && rs->tx_in_flight) {
-+		u32 thresh = ((u64)rs->tx_in_flight * bbr3_loss_thresh_eff(bbr)) >> BBR_SCALE;
++		bool queued = bbr3_queue_building(sk);
++		u32 thresh = bbr3_active_loss_thresh(sk, queued);
 +
-+		if (rs->lost > thresh) {
-+			u64 severe = ((u64)rs->tx_in_flight * BBR_LOSS_HARD_THRESH) >> BBR_SCALE;
-+
-+			if (!bbr->full_bw_reached || bbr3_queue_building(sk) ||
-+			    rs->lost > severe ||
-+			    rs->tx_in_flight > bbr3_inflight_ref(sk, bbr3_max_bw(bbr), ctx))
-+				return true;
-+		}
++		if (bbr3_loss_exceeds(rs->lost, rs->tx_in_flight, thresh) &&
++		    (!bbr->full_bw_reached || queued ||
++		     bbr3_loss_exceeds(rs->lost, rs->tx_in_flight, BBR_LOSS_HARD_THRESH) ||
++		     rs->tx_in_flight > bbr3_inflight_ref(sk, bbr3_max_bw(bbr), ctx)))
++			return true;
 +	}
 +	if (rs->delivered_ce > 0 && rs->delivered > 0 && bbr->ecn_eligible &&
 +	    rs->delivered_ce > (((u64)rs->delivered * BBR_ECN_THRESH) >> BBR_SCALE))
@@ -1014,8 +1018,8 @@ index 0000000..37d7992
 +					  const struct sk_buff *skb)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
-+	const struct bbr3 *bbr = inet_csk_ca(sk);
-+	u32 loss_thresh = min_t(u32, bbr3_loss_thresh_eff(bbr), BBR_UNIT - 1);
++	u32 loss_thresh = min_t(u32, bbr3_active_loss_thresh(sk, bbr3_queue_building(sk)),
++				BBR_UNIT - 1);
 +	u32 pcount = tcp_skb_pcount(skb);
 +	s32 inflight_prev = rs->tx_in_flight - pcount;
 +	s32 lost_prev = rs->lost - pcount;
@@ -1067,11 +1071,10 @@ index 0000000..37d7992
 +		} else {
 +			u32 cut = ((u64)target * (BBR_UNIT - BBR_BETA)) >> BBR_SCALE;
 +
-+			bbr->inflight_hi = max(rs->tx_in_flight, cut);
++			bbr->inflight_hi = max3(rs->tx_in_flight, cut, (u32)BBR_CWND_MIN_TARGET);
 +		}
 +	}
 +	if (in_probe_up) {
-+		bbr->bw_grew_in_probe = 0;
 +		bbr3_start_bw_probe_down(sk);
 +		bbr->refractory_rounds = 2;
 +	}
@@ -1090,12 +1093,24 @@ index 0000000..37d7992
 +	bbr->inflight_lo = min(bbr->inflight_lo, bdp);
 +}
 +
++static inline void bbr3_skip_loss_outage(struct sock *sk)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct bbr3 *bbr = inet_csk_ca(sk);
++
++	bbr->outage_in_round = 1;
++	bbr->round_lost_base = tp->lost;
++	bbr->round_deliv_base = tp->delivered;
++	bbr->bg_sample_lost = 0;
++	bbr->bg_sample_pkts = 0;
++}
++
 +static void bbr3_note_loss(struct sock *sk, u32 newly_lost)
 +{
 +	struct bbr3 *bbr = inet_csk_ca(sk);
 +
 +	if (bbr->full_bw_reached &&
-+	    !bbr3_loss_above_floor(sk, newly_lost, bbr3_queue_building(sk), false))
++	    !bbr3_loss_above_floor(sk, newly_lost, bbr3_queue_building(sk), NULL))
 +		return;
 +	if (!bbr->loss_in_round)
 +		bbr->loss_round_delivered = tcp_sk(sk)->delivered;
@@ -1211,14 +1226,14 @@ index 0000000..37d7992
 +			bbr3_handle_inflight_too_high(sk, rs, ctx);
 +		return false;
 +	}
-+	if (bbr->inflight_hi == ~0U)
++	if (bbr->inflight_hi == ~0U || bbr->mode != BBR_PROBE_BW ||
++	    bbr->cycle_idx != BBR_BW_PROBE_UP)
 +		return false;
 +	if (rs->tx_in_flight > bbr->inflight_hi) {
 +		bbr->inflight_hi = rs->tx_in_flight;
 +		bbr->try_fast_path = 0;
 +	}
-+	if (bbr->mode == BBR_PROBE_BW && bbr->cycle_idx == BBR_BW_PROBE_UP &&
-+	    tp->is_cwnd_limited && rs->acked_sacked > 0 && tcp_snd_cwnd(tp) >= bbr->inflight_hi) {
++	if (tp->is_cwnd_limited && rs->acked_sacked > 0 && tcp_snd_cwnd(tp) >= bbr->inflight_hi) {
 +		u32 cnt = bbr->bw_probe_up_cnt;
 +		u64 acks = (u64)bbr->bw_probe_up_acks + rs->acked_sacked;
 +
@@ -1239,26 +1254,24 @@ index 0000000..37d7992
 +static bool bbr3_check_time_to_probe_bw(struct sock *sk, struct bbr3_ctx *ctx)
 +{
 +	struct bbr3 *bbr = inet_csk_ca(sk);
-+	u32 target, rounds;
++	u32 target, rounds, up_rounds = 0;
 +
 +	if (bbr->refractory_rounds)
++		return false;
++	target = min(bbr3_inflight(sk, bbr3_bw(bbr), BBR_UNIT, ctx), tcp_snd_cwnd(tcp_sk(sk)));
++	rounds = min_t(u32, BBR_BW_PROBE_MAX_ROUNDS, target);
++	if (!tcp_stamp32_us_delta((u32)tcp_sk(sk)->tcp_mstamp,
++				  bbr->cycle_mstamp + bbr->probe_wait_us) &&
++	    bbr->rounds_since_probe < rounds)
 +		return false;
 +	if (bbr->ecn_eligible && bbr->ecn_in_cycle && !bbr->loss_in_cycle &&
 +	    inet_csk(sk)->icsk_ca_state == TCP_CA_Open) {
 +		u64 val = ((u64)bbr->inflight_hi * BBR_ECN_REPROBE_GAIN) >> BBR_SCALE;
 +
-+		bbr3_start_bw_probe_refill(sk, val ? ilog2(val) : 0);
-+		return true;
++		up_rounds = val ? ilog2(val) : 0;
 +	}
-+	target = min(bbr3_inflight(sk, bbr3_bw(bbr), BBR_UNIT, ctx), tcp_snd_cwnd(tcp_sk(sk)));
-+	rounds = min_t(u32, BBR_BW_PROBE_MAX_ROUNDS, target);
-+	if (tcp_stamp32_us_delta((u32)tcp_sk(sk)->tcp_mstamp,
-+				 bbr->cycle_mstamp + bbr->probe_wait_us) > 0 ||
-+	    bbr->rounds_since_probe >= rounds) {
-+		bbr3_start_bw_probe_refill(sk, 0);
-+		return true;
-+	}
-+	return false;
++	bbr3_start_bw_probe_refill(sk, up_rounds);
++	return true;
 +}
 +
 +/* --- Model updates: ACK aggregation, drain, cycle phase, min_rtt, cwnd --- */
@@ -1351,19 +1364,16 @@ index 0000000..37d7992
 +
 +				if (bbr->probe_up_bw &&
 +				    bw >= (((u64)bbr->probe_up_bw * BBR_FULL_BW_THRESH) >> BBR_SCALE)) {
-+					if (bbr->probe_up_gain_idx)
-+						bbr->bw_grew_in_probe = 1;
 +					idx = 1;
 +					bbr->probe_up_lossy = 0;
 +				} else {
-+					bool lossy = bbr->round_loss >
-+						(bbr3_loss_thresh_eff(bbr) <<
-+						 (BBR_BG_LOSS_SCALE - BBR_SCALE));
++					bool lossy = ctx->prev_round_total &&
++						bbr3_loss_exceeds(ctx->prev_round_lost,
++								  ctx->prev_round_total,
++								  bbr3_active_loss_thresh(sk, bbr3_queue_building(sk)));
 +
-+					if (lossy && bbr->probe_up_lossy) {
-+						bbr->bw_grew_in_probe = 0;
++					if (lossy && bbr->probe_up_lossy)
 +						done = true;
-+					}
 +					bbr->probe_up_lossy = lossy;
 +				}
 +				if (idx != bbr->probe_up_gain_idx) {
@@ -1379,7 +1389,6 @@ index 0000000..37d7992
 +				bbr3_reset_full_bw(bbr);
 +				bbr->full_bw = ctx->sample_bw;
 +			} else if (bbr->full_bw_now) {
-+				bbr->bw_grew_in_probe = 0;
 +				done = true;
 +			}
 +			if (done) {
@@ -1391,18 +1400,11 @@ index 0000000..37d7992
 +			if (!bbr3_check_time_to_probe_bw(sk, ctx) &&
 +			    inflight <= bbr3_inflight_with_headroom(bbr) &&
 +			    inflight <= bbr3_inflight(sk, bbr3_max_bw(bbr), BBR_UNIT, ctx)) {
-+				if (bbr->bw_grew_in_probe) {
-+					u32 up_r = bbr->stopped_risky_probe ? 1 : 0;
-+
-+					bbr->bw_grew_in_probe = 0;
-+					bbr3_start_bw_probe_refill(sk, up_r);
-+				} else {
-+					if (bbr->inflight_lo != ~0U)
-+						bbr->inflight_lo = min(bbr->inflight_lo,
-+								       bbr->inflight_hi);
-+					bbr->cycle_idx = BBR_BW_PROBE_CRUISE;
-+					bbr->try_fast_path = 0;
-+				}
++				if (bbr->inflight_lo != ~0U)
++					bbr->inflight_lo = min(bbr->inflight_lo,
++							       bbr->inflight_hi);
++				bbr->cycle_idx = BBR_BW_PROBE_CRUISE;
++				bbr->try_fast_path = 0;
 +			}
 +			break;
 +		}
@@ -1509,28 +1511,47 @@ index 0000000..37d7992
 +	u32 r_lost = tp->lost - bbr->round_lost_base;
 +	u32 r_acked = tp->delivered - bbr->round_deliv_base;
 +	u64 total = (u64)r_lost + r_acked;
++	bool in_loss = inet_csk(sk)->icsk_ca_state == TCP_CA_Loss;
++	bool skip_bg = bbr->outage_in_round || in_loss;
 +	int ce_ratio;
 +
 +	bbr->round_lost_base = tp->lost;
 +	bbr->round_deliv_base = tp->delivered;
++	bbr->outage_in_round = in_loss;
 +	if (bbr->refractory_rounds)
 +		bbr->refractory_rounds--;
 +	if (bbr->round_min_rtt_us != ~0U)
 +		bbr->standing_rtt_us = bbr->round_min_rtt_us;
 +	bbr->round_min_rtt_us = ~0U;
 +
-+	bbr->round_loss = 0;
-+	if (total) {
-+		u64 ratio = min_t(u64, div64_u64((u64)r_lost << BBR_BG_LOSS_SCALE, total), U16_MAX);
++	if (!skip_bg && total) {
++		ctx->prev_round_lost = r_lost;
++		ctx->prev_round_total = max_t(u64, total, tcp_snd_cwnd(tp));
++		/* Only accumulate bg_loss in settled CRUISE rounds without a standing queue. */
++		if (bbr->mode == BBR_PROBE_BW && bbr->cycle_idx == BBR_BW_PROBE_CRUISE &&
++		    bbr->ack_phase != BBR_ACKS_PROBE_STOPPING && !bbr3_queue_building(sk)) {
++			u64 s_lost = (u64)bbr->bg_sample_lost + r_lost;
++			u64 s_total = (u64)bbr->bg_sample_pkts + total;
 +
-+		bbr->round_loss = ratio;
-+		/* Exclude probing and STARTUP drain so overflow never lifts the floor. */
-+		if (!bbr3_is_probing_bw(bbr) && bbr->mode != BBR_DRAIN) {
-+			if (ratio < bbr->bg_loss)
-+				bbr->bg_loss -= (bbr->bg_loss - ratio + 1) >> 1;
-+			else
-+				bbr->bg_loss += (ratio - bbr->bg_loss) >> 5;
++			if (s_total >= BBR_BG_LOSS_MIN_PKTS) {
++				u64 ratio = min_t(u64,
++						  div64_u64(s_lost << BBR_BG_LOSS_SCALE, s_total),
++						  U16_MAX);
++
++				if (ratio < bbr->bg_loss)
++					bbr->bg_loss -= (bbr->bg_loss - ratio + 1) >> 1;
++				else
++					bbr->bg_loss += (ratio - bbr->bg_loss) >> 5;
++				bbr->bg_sample_lost = 0;
++				bbr->bg_sample_pkts = 0;
++			} else {
++				bbr->bg_sample_lost = min_t(u64, s_lost, U8_MAX);
++				bbr->bg_sample_pkts = s_total;
++			}
 +		}
++	} else if (skip_bg) {
++		bbr->bg_sample_lost = 0;
++		bbr->bg_sample_pkts = 0;
 +	}
 +	if (bbr->rounds_since_probe < BBR_BW_PROBE_MAX_ROUNDS)
 +		bbr->rounds_since_probe++;
@@ -1600,20 +1621,23 @@ index 0000000..37d7992
 +				bbr->bw_hi[1] = max(ctx.sample_bw, bbr->bw_hi[1]);
 +			if (rs->losses > 0 &&
 +			    (!bbr->full_bw_reached ||
-+			     bbr3_loss_above_floor(sk, 0, bbr3_queue_building(sk),
-+						   bbr->round_start))) {
-+				if (!bbr->loss_in_round)
++			     bbr3_loss_above_floor(sk, 0, bbr3_queue_building(sk), &ctx))) {
++				if (!bbr->loss_in_round) {
 +					bbr->loss_round_delivered = tp->delivered;
++					bbr->loss_round_start = 0;
++				}
 +				bbr->loss_in_round = 1;
 +				bbr->loss_in_cycle = 1;
 +			}
++			bbr3_update_ack_aggregation(sk, rs);
 +			if (bbr->loss_round_start) {
 +				bbr3_adapt_lower_bounds(sk, &ctx);
 +				bbr->loss_in_round = 0;
 +				bbr->ecn_in_round = 0;
 +			}
++		} else {
++			bbr3_update_ack_aggregation(sk, rs);
 +		}
-+		bbr3_update_ack_aggregation(sk, rs);
 +
 +		if (!bbr->full_bw_reached) {
 +			u32 full_loss_cnt = READ_ONCE(bbr3_full_loss_cnt);
@@ -1767,6 +1791,7 @@ index 0000000..37d7992
 +	struct bbr3 *bbr = inet_csk_ca(sk);
 +
 +	bbr3_reset_full_bw(bbr);
++	bbr3_skip_loss_outage(sk);
 +	bbr->loss_in_round = 0;
 +	bbr->refractory_rounds = 0;
 +	bbr->bw_lo = max(bbr->bw_lo, bbr->undo_bw_lo);
@@ -1806,9 +1831,12 @@ index 0000000..37d7992
 +		bbr->prev_ca_state = TCP_CA_Loss;
 +		tcp_plb_update_state_upon_rto(sk, &bbr->plb);
 +		bbr3_reset_full_bw(bbr);
++		bbr3_skip_loss_outage(sk);
 +		if (!bbr3_is_probing_bw(bbr) && bbr->inflight_lo == ~0U)
 +			bbr->inflight_lo = max(tcp_snd_cwnd(tp), bbr->prior_cwnd);
 +	} else if (bbr->prev_ca_state == TCP_CA_Loss) {
++		bbr->prev_ca_state = new_state;
++		bbr3_skip_loss_outage(sk);
 +		tcp_snd_cwnd_set(tp, max(tcp_snd_cwnd(tp), bbr->prior_cwnd));
 +		bbr->try_fast_path = 0;
 +	}
@@ -1834,8 +1862,9 @@ index 0000000..37d7992
 +	{
 +		const struct bbr3 *bbr = inet_csk_ca(sk);
 +		struct tcp_bbr_info *bi = &info->bbr;
-+		u64 cur_bw = bbr3_rate_bytes_per_sec(sk, bbr3_bw(bbr), BBR_UNIT, 0);
-+		u64 max_bw = bbr3_rate_bytes_per_sec(sk, bbr3_max_bw(bbr), BBR_UNIT, 0);
++		u32 bw_val = bbr3_bw(bbr), max_bw_val = bbr3_max_bw(bbr);
++		u64 cur_bw = bw_val ? bbr3_rate_bytes_per_sec(sk, bw_val, BBR_UNIT, 0) : 0;
++		u64 max_bw = max_bw_val ? bbr3_rate_bytes_per_sec(sk, max_bw_val, BBR_UNIT, 0) : 0;
 +		u64 lo_bw = bbr->bw_lo == ~0U ? ~0ULL :
 +			    bbr3_rate_bytes_per_sec(sk, bbr->bw_lo, BBR_UNIT, 0);
 +		int pg, cg;
@@ -1974,25 +2003,21 @@ index 84d0277..7c18a5f 100644
  
  	rs->delivered_ce = tp->delivered_ce - rs->prior_delivered_ce;
  	/* delivered_ce occupies less than 32 bits in the skb control block */
-@@ -1763,8 +1769,8 @@ static void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
- 	 * longer phase.
- 	 */
- 	snd_us = rs->interval_us;				/* send phase */
--	ack_us = tcp_stamp_us_delta(tp->tcp_mstamp,
--				    rs->prior_mstamp); /* ack phase */
-+	ack_us = tcp_stamp32_us_delta(tp->tcp_mstamp,
-+				      rs->prior_mstamp); /* ack phase */
- 	rs->interval_us = max(snd_us, ack_us);
- 
- 	/* Record both segment send and ack receive intervals */
-@@ -1820,19 +1826,21 @@ static void tcp_rate_skb_delivered(struct sock *sk, struct sk_buff *skb,
+@@ -1820,19 +1826,27 @@ static void tcp_rate_skb_delivered(struct sock *sk, struct sk_buff *skb,
  	if (!rs->prior_delivered ||
  	    tcp_skb_sent_after(tx_tstamp, tp->first_tx_mstamp,
  			       scb->end_seq, rs->last_end_seq)) {
 +		rs->prior_lost	     = scb->tx.lost;
  		rs->prior_delivered_ce  = scb->tx.delivered_ce;
  		rs->prior_delivered  = scb->tx.delivered;
- 		rs->prior_mstamp     = scb->tx.delivered_mstamp;
+-		rs->prior_mstamp     = scb->tx.delivered_mstamp;
++		{
++			u32 ack_us = tcp_stamp32_us_delta(tp->tcp_mstamp,
++							  scb->tx.delivered_mstamp);
++
++			rs->prior_mstamp = tp->tcp_mstamp > ack_us ?
++					   tp->tcp_mstamp - ack_us : 1ULL;
++		}
  		rs->is_app_limited   = scb->tx.is_app_limited;
  		rs->is_retrans	     = scb->sacked & TCPCB_RETRANS;
 +		rs->tx_in_flight     = scb->tx.in_flight;
@@ -2010,7 +2035,7 @@ index 84d0277..7c18a5f 100644
  	}
  	/* Mark off the skb delivered once it's sacked to avoid being
  	 * used again when it's cumulatively acked. For acked packets
-@@ -1875,6 +1883,19 @@ static bool tcp_shifted_skb(struct sock *sk, struct sk_buff *prev,
+@@ -1875,6 +1889,19 @@ static bool tcp_shifted_skb(struct sock *sk, struct sk_buff *prev,
  	WARN_ON_ONCE(tcp_skb_pcount(skb) < pcount);
  	tcp_skb_pcount_add(skb, -pcount);
  
@@ -2030,7 +2055,7 @@ index 84d0277..7c18a5f 100644
  	/* When we're adding to gso_segs == 1, gso_size will be zero,
  	 * in theory this shouldn't be necessary but as long as DSACK
  	 * code can come after this skb later on it's better to keep
-@@ -4140,7 +4161,8 @@ static int tcp_replace_ts_recent(struct tcp_sock *tp, u32 seq)
+@@ -4140,7 +4167,8 @@ static int tcp_replace_ts_recent(struct tcp_sock *tp, u32 seq)
  /* This routine deals with acks during a TLP episode and ends an episode by
   * resetting tlp_high_seq. Ref: TLP algorithm in RFC8985
   */
@@ -2040,7 +2065,7 @@ index 84d0277..7c18a5f 100644
  {
  	struct tcp_sock *tp = tcp_sk(sk);
  
-@@ -4157,6 +4179,7 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+@@ -4157,6 +4185,7 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
  		/* ACK advances: there was a loss, so reduce cwnd. Reset
  		 * tlp_high_seq in tcp_init_cwnd_reduction()
  		 */
@@ -2048,7 +2073,7 @@ index 84d0277..7c18a5f 100644
  		tcp_init_cwnd_reduction(sk);
  		tcp_set_ca_state(sk, TCP_CA_CWR);
  		tcp_end_cwnd_reduction(sk);
-@@ -4167,6 +4190,9 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+@@ -4167,6 +4196,9 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
  			     FLAG_NOT_DUP | FLAG_DATA_SACKED))) {
  		/* Pure dupack: original and TLP probe arrived; no loss */
  		tp->tlp_high_seq = 0;
@@ -2058,7 +2083,7 @@ index 84d0277..7c18a5f 100644
  	}
  }
  
-@@ -4340,6 +4366,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -4340,6 +4372,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
  
  	prior_fack = tcp_is_sack(tp) ? tcp_highest_sack_seq(tp) : tp->snd_una;
  	rs.prior_in_flight = tcp_packets_in_flight(tp);
@@ -2066,7 +2091,7 @@ index 84d0277..7c18a5f 100644
  
  	/* ts_recent update must be made after we are sure that the packet
  	 * is in window.
-@@ -4411,7 +4438,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -4411,7 +4444,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
  	tcp_in_ack_event(sk, flag);
  
  	if (unlikely(tp->tlp_high_seq))
@@ -2075,7 +2100,7 @@ index 84d0277..7c18a5f 100644
  
  	if (tcp_ack_is_dubious(sk, flag)) {
  		if (!(flag & (FLAG_SND_UNA_ADVANCED |
-@@ -4436,6 +4463,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -4436,6 +4469,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
  
  	lost = tp->lost - lost;			/* freshly marked lost */
  	rs.is_ack_delayed = !!(flag & FLAG_ACK_MAYBE_DELAYED);
@@ -2083,7 +2108,7 @@ index 84d0277..7c18a5f 100644
  	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);
  	tcp_cong_control(sk, ack, delivered, flag, sack_state.rate);
  	tcp_xmit_recovery(sk, rexmit);
-@@ -4461,7 +4489,7 @@ no_queue:
+@@ -4461,7 +4495,7 @@ no_queue:
  	tcp_ack_probe(sk);
  
  	if (unlikely(tp->tlp_high_seq))
