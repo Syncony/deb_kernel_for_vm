@@ -1,5 +1,5 @@
 From 374e8618bb79682cb7a313227ce669d6fd6ec920 Mon Sep 17 00:00:00 2001
-From: Antigravity <antigravity@local>
+From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 10:34:36 +0800
 Subject: [PATCH] net/tcp: add reworked modified BBRv3 congestion control
 

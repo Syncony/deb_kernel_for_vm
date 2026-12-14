@@ -112,8 +112,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"
-          ccache --set-config=max_size=2G
+          ccache --set-config=max_size=6G
           ccache --set-config=compression=true
+          ccache --set-config=compression_level=5
+          ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime,locale,random_seed
+          ccache --set-config=hash_dir=false
+          ccache --set-config=base_dir="$BUILD_ROOT/src"
+          ccache --set-config=compiler_check=content
+          ccache --set-config=inode_cache=true
           ccache -z
 
       - name: Fetch kernel source
@@ -171,14 +177,17 @@ jobs:
           cd "$BUILD_ROOT/src"
           cp "${{ github.workspace }}/config" .config
           make LLVM=-19 LLVM_IAS=1 CC="ccache clang-19" HOSTCC="ccache clang-19" olddefconfig
-          KBUILD_BUILD_TIMESTAMP="" make -j"$(nproc)" bindeb-pkg \
+          KBUILD_BUILD_TIMESTAMP="Thu Jan 1 00:00:00 UTC 1970" \
+          KBUILD_BUILD_USER="builder" \
+          KBUILD_BUILD_HOST="ci" \
+          make -j"$(nproc)" bindeb-pkg \
             LLVM=-19 LLVM_IAS=1 \
             CC="ccache clang-19" HOSTCC="ccache clang-19" \
             KCFLAGS="-march=x86-64-v2 -pipe" \
             LOCALVERSION=-cloud \
             DPKG_FLAGS="-Ppkg.linux-upstream.nokerneldbg"
           rm -f "$BUILD_ROOT"/*upstream* "$BUILD_ROOT"/*-dbg_*
-          ccache -s
+          ccache -sv
 
       - name: Publish GitHub Release
         env:
