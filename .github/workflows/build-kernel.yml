@@ -177,9 +177,13 @@ jobs:
           cd "$BUILD_ROOT/src"
           cp "${{ github.workspace }}/config" .config
           make LLVM=-19 LLVM_IAS=1 CC="ccache clang-19" HOSTCC="ccache clang-19" olddefconfig
+          KVER="$(make -s kernelversion | sed 's/-\(rc[1-9]\)/~\1/')"
+          KDEB_PKGVERSION="${KVER}-$(date -u +%Y%m%d%H%M%S)"
+          echo "Using KDEB_PKGVERSION=${KDEB_PKGVERSION}"
           KBUILD_BUILD_TIMESTAMP="Thu Jan 1 00:00:00 UTC 1970" \
           KBUILD_BUILD_USER="builder" \
           KBUILD_BUILD_HOST="ci" \
+          KDEB_PKGVERSION="${KDEB_PKGVERSION}" \
           make -j"$(nproc)" bindeb-pkg \
             LLVM=-19 LLVM_IAS=1 \
             CC="ccache clang-19" HOSTCC="ccache clang-19" \
