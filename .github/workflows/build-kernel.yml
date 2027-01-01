@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: bp-ubuntu-latest-x64-2x
     outputs:
       should_build: ${{ steps.upstream.outputs.should_build }}
       full_sha: ${{ steps.upstream.outputs.full_sha }}
@@ -71,7 +71,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: bp-ubuntu-latest-x64-8x
     env:
       FULL_SHA: ${{ needs.check.outputs.full_sha }}
       TAG: ${{ needs.check.outputs.tag }}
